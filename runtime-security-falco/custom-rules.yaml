@@ -1,0 +1,36 @@
+# Readable copy of our custom Falco rules (also embedded under `customRules`
+# in falco-values.yaml, which is what Helm actually installs). This standalone
+# file is the one to put on the slide.
+#
+# Loaded after Falco's default rule set, so it ADDS to the defaults. The
+# defaults already catch some of our attack on their own:
+#   - `;cat /etc/shadow`  -> default rule "Read sensitive file untrusted"
+# What the defaults do NOT catch is the shell spawn from command injection,
+# because a generic "any shell" rule would be far too noisy. That is exactly
+# the gap a custom, app-specific rule is for.
+
+# A named set of values, used with `in (...)`. Add a namespace here once and
+# every rule that references app_namespaces picks it up.
+- list: app_namespaces
+  items: [stage, prod]
+
+# condition + output + priority = the only element that raises an alert.
+# `spawned_process` and `shell_binaries` are predefined in the default rules:
+#   macro spawned_process = evt.type in (execve, execveat) and evt.dir=<
+#   list  shell_binaries  = [ash, bash, csh, ksh, sh, tcsh, zsh, dash]
+- rule: Shell spawned by web app
+  desc: >
+    A shell was spawned with node as its parent inside an app namespace.
+    Normal for this app = never; a hit means command injection or similar.
+  condition: >
+    spawned_process
+    and container
+    and k8s.ns.name in (app_namespaces)
+    and proc.pname = node
+    and proc.name in (shell_binaries)
+  output: >
+    Shell spawned by web app (possible command injection)
+    pod=%k8s.pod.name ns=%k8s.ns.name parent=%proc.pname
+    cmd=%proc.cmdline image=%container.image.repository
+  priority: WARNING
+  tags: [container, process, mitre_execution, T1059]

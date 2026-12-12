@@ -1,0 +1,230 @@
+// Declarative pipeline syntax starts here
+// DevSecOps pipeline for Juice Shop (the "break the build" demo).
+// Real, vulnerable Juice Shop -> SonarQube Quality Gate fails at the SAST
+// stage -> pipeline stops there, no deploy. The clean-demo-app pipeline
+// (Jenkinsfile.clean-demo-app) is the same shape but passes end to end.
+//
+// Design rule for this demo: ONLY the SAST Quality Gate is allowed to abort
+// the pipeline. Every other scan stage (IaC, Secret, SCA, Container, DAST)
+// just reports findings; it never stops the pipeline.
+pipeline {
+
+    agent { label 'TR-Slave1' }
+
+    environment {
+        APP_NAME          = 'juice-shop'
+        // Our own fork, not upstream: it carries the k8s/ manifests upstream
+        // doesn't have, and will carry the SAST-breaking finding deliberately.
+        APP_GIT_URL       = 'https://github.com/rbozburun/juice-shop'
+        APP_BRANCH        = 'master'
+        DOCKERHUB_REPO    = 'rbozburun/juice-shop'
+        IMAGE             = "${DOCKERHUB_REPO}:${BUILD_NUMBER}"
+        // TODO: replace with the private IP of the k3s node
+        K3S_NODE_IP       = '<K3S_NODE_PRIVATE_IP>'
+        SONAR_PROJECT_KEY = "${APP_NAME}"
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                // Our juice-shop fork owns its own k8s/ manifests (see its
+                // repo), so the only thing to check out is the app itself,
+                // into ./src.
+                dir('src') {
+                    git url: env.APP_GIT_URL, branch: env.APP_BRANCH
+                }
+            }
+        }
+
+        stage('Build & Unit Test') {
+            steps {
+                dir('src') {
+                    // Runs inside a throwaway Node container so the Jenkins slave
+                    // doesn't need Node.js installed directly.
+                    // "npm test" runs frontend + server + API tests, which needs a
+                    // headless browser and is slow. "test:server" is just the
+                    // server unit tests (Node's built-in test runner, no browser) -
+                    // fast and reliable for a live demo.
+                    // --ignore-scripts skips juice-shop's postinstall, which installs
+                    // and builds the whole Angular frontend (slow, and it fails in CI).
+                    // Server unit tests don't need the frontend build.
+                    sh 'docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/app" -w /app node:22 bash -c "npm ci --ignore-scripts && npm run test:server"'
+                }
+            }
+        }
+
+        stage('IaC Scan') {
+            steps {
+                // Scans the app's own k8s manifests (src/k8s/) for misconfigurations
+                // before anything gets deployed. Report-only: does not fail the build.
+                sh '''
+                docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$WORKSPACE:/iac" -w /iac tenable/terrascan scan -i k8s -o json src/k8s > terrascan-report.json || true
+                cat terrascan-report.json
+                '''
+                archiveArtifacts artifacts: 'terrascan-report.json', allowEmptyArchive: true
+            }
+        }
+
+        stage('Secret Scan') {
+            steps {
+                // Report-only: does not fail the build.
+                sh '''
+                OUTPUT=$(docker run --rm trufflesecurity/trufflehog:latest git "$APP_GIT_URL" --json --results=verified | jq -s '.[-1]')
+                echo "$OUTPUT"
+                VERIFIED=$(echo "$OUTPUT" | jq '.verified_secrets // 0')
+                echo "Verified secrets found: $VERIFIED"
+                '''
+            }
+        }
+
+        stage('SCA - Software Composition Analysis') {
+            steps {
+                dependencyCheck additionalArguments: '''
+                    -o "$WORKSPACE/reports"
+                    -s "$WORKSPACE/src"
+                    -f XML
+                    --prettyPrint
+                    --data /var/tmp/dependency-check-data --nvdApiKey "9D990-xxxxB6629"
+                ''', odcInstallation: 'Dependency_Check'
+                dependencyCheckPublisher pattern: 'reports/dependency-check-report.xml'
+            }
+        }
+
+        stage('SAST - Static Application Security Testing') {
+            steps {
+                /* 
+                Don't break pipeline:
+                catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
+                    script {
+                        def scannerHome = tool 'sonar-scanner'
+                        withSonarQubeEnv('Sonar Server') {
+                            sh "${scannerHome}/bin/sonar-scanner -Dsonar.projectKey=${env.SONAR_PROJECT_KEY} -Dsonar.sources=src -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=300 -Dsonar.exclusions=**/node_modules/**,**/frontend/** "
+                        }
+                    }
+                }
+                
+                */
+                script {
+                    def scannerHome = tool 'sonar-scanner'
+                    withSonarQubeEnv('Sonar Server') {
+                        sh "${scannerHome}/bin/sonar-scanner -Dsonar.projectKey=${env.SONAR_PROJECT_KEY} -Dsonar.sources=src -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=300 -Dsonar.exclusions=**/node_modules/**,**/frontend/** "
+                    }
+                }
+            }
+        }
+
+        stage('Build Image') {
+            steps {
+                dir('src') {
+                    sh 'docker build -t $IMAGE .'
+                }
+            }
+        }
+
+        stage('Container Image Scan') {
+            steps {
+                // Scans the image we just built (not a public one). Report-only.
+                // --group-add: gives the container user the docker.sock's group (GID), so it can access the Docker API
+                sh '''
+                mkdir -p "$WORKSPACE/reports" "$HOME/.cache/trivy"
+                docker run --rm \
+                  --user "$(id -u):$(id -g)" \
+                  --group-add "$(stat -c %g /var/run/docker.sock)" \
+                  -e HOME=/tmp \
+                  -e TRIVY_CACHE_DIR=/cache \
+                  -v /var/run/docker.sock:/var/run/docker.sock \
+                  -v "$HOME/.cache/trivy:/cache" \
+                  -v "$WORKSPACE/reports:/output" \
+                  --entrypoint sh \
+                  aquasec/trivy:0.72.0 -c "\
+                    trivy plugin install scan2html && \
+                    trivy scan2html image --scanners vuln,misconfig,license $IMAGE --scan2html-flags --output /output/trivy_report.html"
+                '''
+                publishHTML([allowMissing: true, alwaysLinkToLastBuild: false, icon: '', keepAll: false, reportDir: 'reports/', reportFiles: 'trivy_report.html', reportName: 'Container Scanning Report', reportTitles: '', useWrapperFileDirectly: true])
+            }
+        }
+
+        stage('Push Image') {
+            steps {
+                // withCredentials masks DOCKERHUB_PASS in the console log; piping
+                // it via --password-stdin keeps it out of `ps`/shell history too.
+                withCredentials([usernamePassword(credentialsId: 'dockerhub-creds', usernameVariable: 'DOCKERHUB_USER', passwordVariable: 'DOCKERHUB_PASS')]) {
+                    sh '''
+                    echo "$DOCKERHUB_PASS" | docker login -u "$DOCKERHUB_USER" --password-stdin
+                    docker push $IMAGE
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy Stage') {
+            steps {
+                withCredentials([file(credentialsId: 'kubeconfig', variable: 'KUBECONFIG')]) {
+                    sh '''
+                    kubectl -n stage apply -f src/k8s/stage/
+                    kubectl -n stage set image deployment/$APP_NAME $APP_NAME=$IMAGE
+                    kubectl -n stage rollout status deployment/$APP_NAME
+                    '''
+                    // Each app has its own NodePort (see k8s/<app>/stage/service.yaml).
+                    // Read it back instead of hardcoding it a second time here.
+                    script {
+                        env.STAGE_NODE_PORT = sh(
+                            script: 'kubectl -n stage get svc $APP_NAME -o jsonpath="{.spec.ports[0].nodePort}"',
+                            returnStdout: true
+                        ).trim()
+                    }
+                }
+            }
+        }
+
+        stage('DAST') {
+            environment {
+                TARGET_URL = "http://${K3S_NODE_IP}:${env.STAGE_NODE_PORT}"
+            }
+            steps {
+                // Baseline scan: passive checks only, against the stage namespace.
+                // -I means warnings don't fail the build.
+                sh '''
+                mkdir -p "$WORKSPACE/reports"
+                chmod 777 "$WORKSPACE/reports"
+                docker run --rm \
+                -e HOME=/zap/wrk \
+                -v "$WORKSPACE/reports:/zap/wrk:rw" \
+                zaproxy/zap-stable \
+                zap-baseline.py \
+                    -t "$TARGET_URL" \
+                    -r zap_report.html \
+                    -I
+                '''
+                publishHTML([allowMissing: true, alwaysLinkToLastBuild: false, icon: '', keepAll: false, reportDir: 'reports/', reportFiles: 'zap_report.html', reportName: 'DAST Report', reportTitles: '', useWrapperFileDirectly: true])
+            }
+        }
+
+        stage('Approval') {
+            steps {
+                input message: 'Deploy to prod?'
+            }
+        }
+
+        stage('Deploy Prod') {
+            steps {
+                withCredentials([file(credentialsId: 'kubeconfig', variable: 'KUBECONFIG')]) {
+                    sh '''
+                    kubectl -n prod apply -f src/k8s/prod/
+                    kubectl -n prod set image deployment/$APP_NAME $APP_NAME=$IMAGE
+                    kubectl -n prod rollout status deployment/$APP_NAME
+                    '''
+                }
+            }
+        }
+    }
+
+    // Post actions that always run after the pipeline stages
+    post {
+        always {
+            // Clean up the workspace after the job runs
+            cleanWs()
+        }
+    }
+}
