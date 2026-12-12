@@ -1,0 +1,81 @@
+# Helm values for installing Falco on the k3s node (stage + prod live here).
+#
+#   helm repo add falcosecurity https://falcosecurity.github.io/charts
+#   helm repo update
+#   helm install falco falcosecurity/falco \
+#     --namespace falco --create-namespace \
+#     -f falco-values.yaml
+#
+# Tested against the falcosecurity/falco chart (Falco 0.39.x). If a value name
+# has moved in your chart version, `helm show values falcosecurity/falco` is
+# the source of truth — the two things that MUST be right on k3s are the driver
+# (modern_ebpf) and the containerd socket path.
+
+# --- Driver -----------------------------------------------------------------
+# Ubuntu 24.04 ships a 6.x kernel with BTF, so the eBPF probe needs no kernel
+# headers and nothing to compile. Verify on the node first:
+#   uname -r                     # >= 5.8
+#   ls /sys/kernel/btf/vmlinux   # must exist
+driver:
+  kind: modern_ebpf
+
+# Line-buffer the output so alerts show up immediately in `kubectl logs -f`
+# during the live demo (without this, output is block-buffered).
+tty: true
+
+# --- Container metadata (THE k3s gotcha) ------------------------------------
+# k3s does NOT use the default /run/containerd/containerd.sock. Point Falco at
+# k3s's own socket, or every alert comes through with empty pod/namespace/image
+# fields and the demo falls flat.
+collectors:
+  containerd:
+    enabled: true
+    socket: /run/k3s/containerd/containerd.sock
+  docker:
+    enabled: false
+  crio:
+    enabled: false
+
+# --- Our own rules ----------------------------------------------------------
+# Shipped as /etc/falco/rules.d/custom-rules.yaml, loaded AFTER the default
+# rule set, so we extend the defaults instead of editing them. Keep this block
+# in sync with custom-rules.yaml in this folder (that file is the readable copy
+# used on the slides).
+customRules:
+  custom-rules.yaml: |-
+    # Namespaces that hold our apps. Add one here and every rule below follows.
+    - list: app_namespaces
+      items: [stage, prod]
+
+    # Our vulnerable demo app is a Node process. In normal operation Node should
+    # never fork a shell. Command injection does exactly that, so a shell whose
+    # parent is `node` inside an app namespace is a strong compromise signal.
+    - rule: Shell spawned by web app
+      desc: >
+        A shell was spawned with node as its parent inside an app namespace.
+        Normal for this app = never; a hit means command injection or similar.
+      condition: >
+        spawned_process
+        and container
+        and k8s.ns.name in (app_namespaces)
+        and proc.pname = node
+        and proc.name in (shell_binaries)
+      output: >
+        Shell spawned by web app (possible command injection)
+        pod=%k8s.pod.name ns=%k8s.ns.name parent=%proc.pname
+        cmd=%proc.cmdline image=%container.image.repository
+      priority: WARNING
+      tags: [container, process, mitre_execution, T1059]
+
+# --- Alert routing (Falcosidekick) ------------------------------------------
+# Sidekick is a small router for Falco alerts: it forwards them to Slack, Loki,
+# webhooks, etc. The web UI gives a live feed we can screenshot. Both are off by
+# default. Point OUTPUT at your own Slack webhook when you want that on a slide.
+falcosidekick:
+  enabled: true
+  webui:
+    enabled: true
+  # config:
+  #   slack:
+  #     webhookurl: "https://hooks.slack.com/services/XXX/YYY/ZZZ"
+  #     minimumpriority: "notice"

@@ -1,0 +1,30 @@
+# Initial image is a placeholder; the pipeline overwrites it with
+# "kubectl set image" right after this manifest is applied.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: clean-demo-app
+  labels:
+    app: clean-demo-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: clean-demo-app
+  template:
+    metadata:
+      labels:
+        app: clean-demo-app
+    spec:
+      containers:
+        - name: clean-demo-app
+          image: nginx:alpine
+          ports:
+            - containerPort: 3000
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
