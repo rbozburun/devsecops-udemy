@@ -1,0 +1,82 @@
+// Deploys the VULNERABLE build of clean-demo-app (branch: vulnerable) to the
+// stage namespace, for the "Runtime Security with Falco" section.
+//
+// Separate from Jenkinsfile.clean-demo-app on purpose:
+//   - SAST only reports here. It never stops the build, so the vulnerable app
+//     ships anyway and Falco gets something to catch at runtime.
+//   - Its own SonarQube project, so the clean app's history stays clean.
+//   - No prod stage: this image is exploitable by design.
+pipeline {
+
+    agent { label 'TR-Slave1' }
+
+    environment {
+        APP_NAME          = 'clean-demo-app'
+        APP_GIT_URL       = 'https://github.com/rbozburun/clean-demo-app'
+        APP_BRANCH        = 'vulnerable'
+        DOCKERHUB_REPO    = 'rbozburun/clean-demo-app'
+        IMAGE             = "${DOCKERHUB_REPO}:vulnerable-${BUILD_NUMBER}"
+        SONAR_PROJECT_KEY = 'clean-demo-app-vulnerable'
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                dir('src') {
+                    git url: env.APP_GIT_URL, branch: env.APP_BRANCH
+                }
+            }
+        }
+
+        stage('SAST (report only)') {
+            steps {
+                script {
+                    def scannerHome = tool 'sonar-scanner'
+                    withSonarQubeEnv('Sonar Server') {
+                        // No sonar.qualitygate.wait: a failed Quality Gate does not stop the build.
+                        sh "${scannerHome}/bin/sonar-scanner -Dsonar.projectKey=${env.SONAR_PROJECT_KEY} -Dsonar.sources=src"
+                    }
+                }
+            }
+        }
+
+        stage('Build Image') {
+            steps {
+                dir('src') {
+                    sh 'docker build -t $IMAGE .'
+                }
+            }
+        }
+
+        stage('Push Image') {
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'dockerhub-creds', usernameVariable: 'DOCKERHUB_USER', passwordVariable: 'DOCKERHUB_PASS')]) {
+                    sh '''
+                    echo "$DOCKERHUB_PASS" | docker login -u "$DOCKERHUB_USER" --password-stdin
+                    docker push $IMAGE
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy Stage') {
+            steps {
+                withCredentials([file(credentialsId: 'kubeconfig', variable: 'KUBECONFIG')]) {
+                    sh '''
+                    kubectl -n stage apply -f src/k8s/stage/
+                    kubectl -n stage set image deployment/$APP_NAME $APP_NAME=$IMAGE
+                    kubectl -n stage rollout status deployment/$APP_NAME
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            // Clean up the workspace after the job runs
+            cleanWs()
+        }
+    }
+}

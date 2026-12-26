@@ -74,17 +74,21 @@ and "rules loaded".
 
 ## Step 2 — Deploy the vulnerable app
 
-On the slave (see `deploy-vulnerable.sh` for the scripted version):
+Run the `clean-demo-app-vulnerable` Jenkins job (`Jenkinsfile.clean-demo-app-vulnerable`,
+setup in `docs/jenkins-setup.md`). It checks out the `vulnerable` branch, runs SAST in
+report-only mode, builds and pushes the image, and deploys it to `stage`.
+
+Then check the result:
 
 ```bash
-git clone --branch vulnerable https://github.com/rbozburun/clean-demo-app /tmp/cda
-docker build -t rbozburun/clean-demo-app:vulnerable /tmp/cda
-docker push rbozburun/clean-demo-app:vulnerable
-kubectl -n stage apply -f /tmp/cda/k8s/stage/
-kubectl -n stage set image deployment/clean-demo-app clean-demo-app=rbozburun/clean-demo-app:vulnerable
 kubectl -n stage rollout status deployment/clean-demo-app
 kubectl -n stage get svc clean-demo-app    # note the NodePort (30002)
 ```
+
+It replaces the clean build in `stage`. Do not run the `clean-demo-app` job during the
+demo: it would put the clean image back.
+
+Without Jenkins, `deploy-vulnerable.sh` does the same build and deploy by hand (no SAST).
 
 📸 **Screenshot:** deployment rolled out, service on NodePort 30002.
 
@@ -158,7 +162,7 @@ is the bridge to the Monitoring/Grafana section.
 ```bash
 helm uninstall falco -n falco
 kubectl delete ns falco
-kubectl -n stage delete -f /tmp/cda/k8s/stage/
+kubectl -n stage delete deployment,service clean-demo-app
 ```
 
 ---

@@ -36,13 +36,15 @@ Create (or edit) a gate with a condition that trips on real findings, e.g.:
 
 - Condition: **Security Rating** is worse than **A**, on **Overall Code**
 
-Create both Sonar projects with these exact keys (each Jenkinsfile hardcodes
+Create these Sonar projects with these exact keys (each Jenkinsfile hardcodes
 `SONAR_PROJECT_KEY` to match):
 
 - `juice-shop`
 - `clean-demo-app`
+- `clean-demo-app-vulnerable` (Falco demo, report only)
 
-Assign the gate to both so it applies consistently.
+Assign the gate to `juice-shop` and `clean-demo-app` so it applies consistently.
+The vulnerable job does not wait for the gate, so its result never stops the build.
 
 ## 6. OWASP Dependency-Check Tool (Manage Jenkins -> Tools)
 
@@ -76,7 +78,7 @@ spec:
         - name: regcred
 ```
 
-## 8. Two Jenkins jobs, two Jenkinsfiles, two app repos
+## 8. Three Jenkins jobs, three Jenkinsfiles, two app repos
 
 Each app owns its own GitHub repo, including its own `k8s/stage/` and
 `k8s/prod/` manifests — nothing deploy-related lives in this
@@ -88,6 +90,7 @@ the pipelines never read those.
 |--------------------|------------------------------|-----------------------------------------------|----------|------------------|
 | `clean-demo-app`   | `Jenkinsfile.clean-demo-app` | `https://github.com/rbozburun/clean-demo-app`  | `main`   | Quality Gate passes, full run to prod |
 | `juice-shop`       | `Jenkinsfile.juice-shop`     | `https://github.com/rbozburun/juice-shop`      | `master` | Quality Gate fails at SAST, pipeline stops |
+| `clean-demo-app-vulnerable` | `Jenkinsfile.clean-demo-app-vulnerable` | `https://github.com/rbozburun/clean-demo-app` | `vulnerable` | SAST only reports, deploys to stage only (Falco demo) |
 
 `juice-shop` points at **our fork**, not upstream `juice-shop/juice-shop` —
 upstream doesn't have (and shouldn't need) our `k8s/` manifests, and this is
@@ -95,11 +98,14 @@ also where the deliberate SAST-breaking finding will live.
 
 They point at two different apps on purpose: Juice Shop has far too many
 real findings to isolate "just the one SAST issue" cleanly, so the no-break
-demo uses a tiny purpose-built static app instead. That app has a single
-branch (`main`) with no findings — nothing to fix, nothing to toggle.
+demo uses a tiny purpose-built static app instead. Its `main` branch has no
+findings — nothing to fix, nothing to toggle. Its `vulnerable` branch is only
+for the Falco demo and has its own job.
 
 One name per app everywhere: GitHub repo, Docker Hub repo, Jenkins job name,
-SonarQube project key are all identical (`juice-shop` / `clean-demo-app`).
+SonarQube project key are all identical (`juice-shop` / `clean-demo-app`). The
+exception is the vulnerable build: its job and Sonar project are named
+`clean-demo-app-vulnerable`, and its images are tagged `vulnerable-<build number>`.
 
 Each job is set up as a "Pipeline" job with its **matching Jenkinsfile
 pasted directly into the job config** ("Pipeline script", not "Pipeline
@@ -119,7 +125,9 @@ job never overwrites the other's deployment:
 | `clean-demo-app`   | `30002`           | `30003`           |
 
 These are fixed in each app repo's `k8s/stage/service.yaml` and
-`k8s/prod/service.yaml`. The `DAST` stage reads the actual NodePort back
+`k8s/prod/service.yaml`. `clean-demo-app-vulnerable` deploys to the same
+`clean-demo-app` Deployment in `stage` and replaces the clean build; run the
+`clean-demo-app` job to put it back. The `DAST` stage reads the actual NodePort back
 from the cluster after deploy (doesn't hardcode it), so it always targets
 the right one.
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Deploy the VULNERABLE build of clean-demo-app to the stage namespace.
 # Run this on the Jenkins slave (it has docker + kubectl + the kubeconfig that
-# points at the k3s node). This is the standalone version of what the pipeline
-# does; here we do it by hand so the Falco demo doesn't depend on a full run.
+# points at the k3s node). Fallback for when Jenkins is not available: the
+# normal way is the clean-demo-app-vulnerable job
+# (Jenkinsfile.clean-demo-app-vulnerable). This script skips the SAST stage.
 set -euo pipefail
 
 IMAGE="${IMAGE:-rbozburun/clean-demo-app:vulnerable}"
