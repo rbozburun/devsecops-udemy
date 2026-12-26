@@ -157,6 +157,17 @@ is the bridge to the Monitoring/Grafana section.
 
 📸 **Screenshot:** Falcosidekick web UI showing the alerts; (optional) Slack message.
 
+## Files for the follow-up sections
+
+The slides after this demo download these files. The install command is at the
+top of each one.
+
+| File | Used for |
+|---|---|
+| `runtime-security-falco/talon-values.yaml` | Falco Talon: delete the attacked pod, `stage` only |
+| `monitoring/loki-values.yaml` | Loki: single pod, logs are not persistent |
+| `monitoring/config.alloy` | Grafana Alloy: collect logs from `stage`, `prod` and `falco` |
+
 ## Teardown
 
 ```bash

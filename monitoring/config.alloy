@@ -1,0 +1,28 @@
+// Grafana Alloy: collect pod logs from stage, prod and falco, push them to Loki.
+//
+//   helm repo add grafana https://grafana.github.io/helm-charts
+//   helm install alloy grafana/alloy --version 1.17.0 -n monitoring \
+//     --set controller.type=deployment --set-file alloy.configMap.content=config.alloy
+
+discovery.kubernetes "pods" {
+  role = "pod"
+  namespaces {
+    names = ["stage", "prod", "falco"]
+  }
+}
+discovery.relabel "pods" {
+  targets = discovery.kubernetes.pods.targets
+  rule {
+    action = "labelmap"
+    regex  = "__meta_kubernetes_(namespace|pod_name)"
+  }
+}
+loki.source.kubernetes "pods" {
+  targets    = discovery.relabel.pods.output
+  forward_to = [loki.write.lab.receiver]
+}
+loki.write "lab" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

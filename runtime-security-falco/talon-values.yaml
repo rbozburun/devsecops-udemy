@@ -1,0 +1,26 @@
+# Falco Talon: delete the attacked pod automatically, in stage only.
+#
+#   helm upgrade falco ./falco -n falco --reuse-values -f talon-values.yaml
+
+responseActions:
+  enabled: true
+falcosidekick:
+  config:
+    talon:
+      address: http://falco-talon:2803
+      minimumpriority: notice
+falco-talon:
+  config:
+    rulesOverride: |
+      - rule: Kill pod in stage
+        match:
+          rules:
+            - Read sensitive file untrusted
+            - Terminal shell in container
+          output_fields:
+            - k8s.ns.name=stage
+        actions:
+          - action: Terminate Pod
+            parameters:
+              ignore_standalone_pods: true
+              grace_period_seconds: 1
