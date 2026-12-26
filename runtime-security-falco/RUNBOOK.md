@@ -15,7 +15,8 @@ slaytın adı yazar.
    `curl` ile container içinde komut çalıştırıyor.
 3. Falco bunu yakalıyor, Falcosidekick e-posta gönderiyor, Falco Talon pod'u
    siliyor.
-4. Prometheus, Loki ve Grafana ile ne zaman ve ne olduğunu inceliyoruz.
+4. Prometheus, Loki ve Grafana ile olayı adım adım inceliyoruz. Aynı araçlarla
+   bir mağazanın en yoğun saatlerini de buluyoruz.
 
 ## Ortam (Lab Setup: Falco on K3s)
 
@@ -458,7 +459,7 @@ kubectl -n falco logs deploy/falco-falcosidekick | grep "Enabled Outputs"
 Listede Loki olmalı. Grafana'da: Connections > Data sources > Add new data
 source > Loki. URL alanına `http://loki:3100` yaz, `Save & test`'e bas.
 
-### Adım 20: Saldırıyı loglarda bul (Find the Attack)
+### Adım 20: Bağlantıyı test et (Test It: One Attack)
 
 ```bash
 NODE=$(hostname -I | awk '{print $1}')
@@ -477,18 +478,161 @@ Biz nasıl müdahale ettik?
 {namespace="falco", pod_name=~"falco-talon.*"} |= "has been terminated"
 ```
 
-Uygulamanın kendi logları (The App Said Nothing). Saldırıdan hiç iz yok, çünkü
-uygulama istekleri loglamıyor:
+Uygulamanın kendi logları (The App Said Nothing). `stage`'deki zafiyetli sürüm
+istekleri loglamadığı için saldırıdan iz yok. `prod`'daki temiz sürüm nginx'tir,
+her isteği yazar:
 
 ```logql
-{namespace=~"stage|prod"}
+{namespace=~"stage|prod", pod_name=~"clean-demo-app.*"}
 ```
+
+## Bölüm 6: Senaryo 1, olay müdahalesi ve adli analiz
+
+### Adım 21: Olayı oluştur (First, Play the Attacker)
+
+`stage`'de zafiyetli sürüm çalışıyor olmalı (Adım 8). Script 20 saniye arayla
+yedi komut gönderir. Her biri kritik alarm ürettiği için birkaç e-posta gelir.
+
+```bash
+REPO=https://raw.githubusercontent.com/rbozburun/devsecops-udemy/main
+curl -fsSLO $REPO/runtime-security-falco/incident.sh
+bash incident.sh $(hostname -I | awk '{print $1}')
+```
+
+### Adım 22: Beş soruyla incele (Case File)
+
+Bütün sorgular Grafana Explore'da çalışır.
+
+**1. Ne zaman başladı?** (veri kaynağı: Prometheus) İlk basamak başlangıç, son
+basamak bitiştir:
+
+```promql
+sum by (rule) (falcosecurity_falcosidekick_falco_events_total{k8s_ns_name="stage"})
+```
+
+**2. Ne çalıştırdılar?** (Loki, en eski üstte) Komutları sırasıyla gösterir:
+
+```logql
+{rule="Shell spawned by web app", k8s_ns_name="stage"}
+| regexp `cmd=(?P<cmd>.+) image=` | line_format `{{.cmd}}`
+```
+
+**3. Ne kadar yayıldı?** (Loki, tür: Instant) Alarmı olan pod'lar:
+
+```logql
+sum by (k8s_ns_name, k8s_pod_name, rule) (count_over_time({rule=~".+"}[1h]))
+```
+
+Dışarı bağlantı oldu mu? (Adım 6'daki kural gerekir)
+
+```logql
+{rule="Network tool in app namespace"}
+```
+
+**4. Nasıl müdahale ettik?** (Loki)
+
+```logql
+{namespace="falco", pod_name=~"falco-talon.*"} |= "has been terminated"
+```
+
+**5. Nasıl girdiler?** Kodda: `/api/ping`, kullanıcıdan geleni doğrudan shell'e
+veriyor (CWE-78).
+
+Grafana saati kendi bilgisayarına göre, Falco satırının içindeki saat UTC'ye
+göredir. Raporda tek bir saat dilimi kullan.
+
+### Adım 23: Kanıtı sakla (Save the Evidence)
+
+Düzeltmeden önce yap. Loki'nin verisi pod silinince kaybolur.
+
+```bash
+LOKI=$(kubectl -n monitoring get svc loki -o jsonpath='{.spec.clusterIP}')
+curl -sG "http://$LOKI:3100/loki/api/v1/query_range" \
+  --data-urlencode 'query={k8s_ns_name="stage"}' \
+  -d since=3h -d limit=5000 -o evidence.json
+
+sha256sum evidence.json | tee evidence.sha256
+
+kubectl -n stage get pod -l app=clean-demo-app \
+  -o jsonpath='{.items[0].status.containerStatuses[0].imageID}'; echo
+```
+
+### Adım 24: Düzelt ve kanıtla (Fix It, Then Prove It)
+
+Jenkins'te `clean-demo-app` job'ını çalıştır, temiz imajı `stage`'e geri getirir.
+Sonra aynı saldırıyı tekrarla:
+
+```bash
+bash incident.sh $(hostname -I | awk '{print $1}')
+```
+
+Grafana'da son 5 dakikaya bak. İlk sorgu boş gelmeli, ikincisi saldırı
+denemelerini 404 olarak göstermeli:
+
+```logql
+{rule="Shell spawned by web app", k8s_ns_name="stage"}
+```
+
+```logql
+{namespace="stage", pod_name=~"clean-demo-app.*"} |= "/api/ping"
+```
+
+## Bölüm 7: Senaryo 2, mağazanın en yoğun saatleri
+
+### Adım 25: Mağazayı bağla (Connect the Shop)
+
+```bash
+kubectl -n prod get pods -l app=juice-shop
+
+REPO=https://raw.githubusercontent.com/rbozburun/devsecops-udemy/main
+curl -fsSLO $REPO/monitoring/juice-shop-servicemonitor.yaml
+kubectl apply -f juice-shop-servicemonitor.yaml
+```
+
+Bir dakika sonra Prometheus'ta `1` görmelisin:
+
+```promql
+up{job="juice-shop"}
+```
+
+Juice Shop `prod`'da çalışmıyorsa `stage`'dekini kullan: script'e port olarak
+`30000` ver, sorgularda `namespace="stage"` yaz.
+
+### Adım 26: 24 dakikada bir gün (One Day in 24 Minutes)
+
+```bash
+REPO=https://raw.githubusercontent.com/rbozburun/devsecops-udemy/main
+curl -fsSLO $REPO/monitoring/traffic.sh
+bash traffic.sh $(hostname -I | awk '{print $1}')
+```
+
+1 dakika, mağazada 1 saattir. Script her satırda gerçek saati ve mağaza saatini
+yazar. Sayılar uydurmadır, amaç yöntemi göstermektir.
+
+### Adım 27: Günü oku (Read the Day)
+
+Son mağaza saatindeki istek sayısı:
+
+```promql
+sum(increase(http_requests_count{job="juice-shop", namespace="prod"}[1m]))
+```
+
+Son mağaza saatindeki sipariş sayısı:
+
+```promql
+juiceshop_orders_placed_total{namespace="prod"}
+- juiceshop_orders_placed_total{namespace="prod"} offset 1m
+```
+
+İki ziyaret zirvesi var (12:00 ve 20:00), ama satış zirvesi yalnızca akşam.
+Gerçek bir mağazada `1m` yerine `1h` yazıp son 7 güne bakarsın.
 
 ---
 
 ## Temizlik
 
 ```bash
+kubectl delete -f juice-shop-servicemonitor.yaml
 helm uninstall alloy loki monitoring -n monitoring
 helm uninstall falco -n falco
 kubectl delete ns monitoring falco

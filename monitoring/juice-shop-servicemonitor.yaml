@@ -1,0 +1,21 @@
+# Tell Prometheus to read /metrics of Juice Shop in stage and prod.
+#
+#   kubectl apply -f juice-shop-servicemonitor.yaml
+
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: juice-shop
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  namespaceSelector:
+    matchNames: [stage, prod]
+  selector:
+    matchLabels:
+      app: juice-shop
+  endpoints:
+    - targetPort: 3000
+      path: /metrics
+      interval: 15s
