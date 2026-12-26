@@ -1,64 +1,61 @@
-# Jenkins Setup Checklist
+# Jenkins kurulumu
 
-Manual, one-time configuration required in Jenkins before `Jenkinsfile.juice-shop`
-and `Jenkinsfile.clean-demo-app` can run. Pipeline code cannot set these —
-they live in the Jenkins UI.
+Pipeline'ları çalıştırmadan önce Jenkins ve SonarQube arayüzünde bir kez yapman
+gereken ayarlar. Bunlar koddan yapılamaz.
 
-## 1. Credentials (Manage Jenkins -> Credentials)
+Tabloda ve başlıklarda geçen adları **aynen** yaz, Jenkinsfile'lar bu adları arar.
 
-| ID                | Kind                  | Used for                                   |
-|-------------------|-----------------------|---------------------------------------------|
-| `kubeconfig`      | Secret file            | `/etc/rancher/k3s/k3s.yaml` from the k3s node, with `server:` changed to `https://<k3s-node-private-ip>:6443` |
-| `dockerhub-creds` | Username with password | Docker Hub login (username + access token) used by the `Push Image` stage |
+## 1. Credentials (Manage Jenkins > Credentials)
 
-## 2. SonarQube Server (System Settings -> SonarQube servers)
+| ID | Tür | Ne için? |
+|---|---|---|
+| `kubeconfig` | Secret file | K3s node'undaki `/etc/rancher/k3s/k3s.yaml` dosyası. İçindeki `server:` satırını `https://<k3s-node-private-ip>:6443` yap |
+| `dockerhub-creds` | Username with password | `Push Image` adımının Docker Hub girişi. Şifre yerine access token kullan |
 
-- Name: `SonarServer` (must match `withSonarQubeEnv('SonarServer')` in both Jenkinsfiles)
-- Server URL: `http://localhost:9000` (SonarQube runs on the Jenkins Master per your setup)
-- Server authentication token: generate in SonarQube under *My Account -> Security*
+## 2. SonarQube sunucusu (Manage Jenkins > System > SonarQube servers)
 
-## 3. SonarQube Scanner Tool (Manage Jenkins -> Tools)
+- Ad: `Sonar Server` (boşluklu)
+- Server URL: `http://localhost:9000` (SonarQube, Jenkins Master ile aynı makinedeyse)
+- Authentication token: SonarQube'da **My Account > Security** altında oluştur
 
-- Name: `sonar-scanner` (must match `tool 'sonar-scanner'` in both Jenkinsfiles)
-- Install automatically, or point at an existing install
+## 3. SonarQube Scanner (Manage Jenkins > Tools)
 
-## 4. SonarQube Webhook (SonarQube UI -> Administration -> Configuration -> Webhooks)
+- Ad: `sonar-scanner`
+- "Install automatically" seçilebilir
 
-- URL: `http://<jenkins-master-address>:8080/sonarqube-webhook/`
-- Required for the `waitForQualityGate` step to receive the pass/fail result.
-  Without this, the SAST stage will time out after 5 minutes instead of
-  failing/passing immediately.
+## 4. Quality Gate (SonarQube > Quality Gates)
 
-## 5. SonarQube Quality Gate (SonarQube UI -> Quality Gates)
+Pipeline'ı durdurabilen tek tarama SAST'tır, kararı da bu Quality Gate verir.
+Şu koşulla bir Quality Gate oluştur:
 
-This is what makes the SAST stage the *only* stage that breaks the build.
-Create (or edit) a gate with a condition that trips on real findings, e.g.:
+- **Overall Code** üzerinde **Security Rating**, **A**'dan kötüyse başarısız
 
-- Condition: **Security Rating** is worse than **A**, on **Overall Code**
+Sonra SonarQube'da bu key'lerle üç proje oluştur:
 
-Create these Sonar projects with these exact keys (each Jenkinsfile hardcodes
-`SONAR_PROJECT_KEY` to match):
+| Proje key'i | Quality Gate |
+|---|---|
+| `juice-shop` | Yukarıdakini ata |
+| `clean-demo-app` | Yukarıdakini ata |
+| `clean-demo-app-vulnerable` | Gerekmez, bu job sonucu beklemez |
 
-- `juice-shop`
-- `clean-demo-app`
-- `clean-demo-app-vulnerable` (Falco demo, report only)
+Webhook gerekmez. Tarayıcı, sonucu SonarQube'dan kendisi bekler
+(`sonar.qualitygate.wait=true`, en fazla 5 dakika).
 
-Assign the gate to `juice-shop` and `clean-demo-app` so it applies consistently.
-The vulnerable job does not wait for the gate, so its result never stops the build.
+## 5. OWASP Dependency-Check (Manage Jenkins > Tools)
 
-## 6. OWASP Dependency-Check Tool (Manage Jenkins -> Tools)
+- Önce [OWASP Dependency-Check eklentisini](https://plugins.jenkins.io/dependency-check-jenkins-plugin/) kur
+- Ad: `Dependency_Check`
 
-- Requires the [OWASP Dependency-Check Jenkins plugin](https://plugins.jenkins.io/dependency-check-jenkins-plugin/)
-- Name: `Dependency_Check` (must match `odcInstallation: 'Dependency_Check'`)
+## 6. Jenkinsfile'larda değiştirmen gerekenler
 
-## 7. Jenkinsfile environment placeholders
+| Değişken | Hangi dosyada? | Ne yazacaksın? |
+|---|---|---|
+| `DOCKERHUB_REPO` | Üçünde de | **Kendi** Docker Hub repo'n, örneğin `<kullanici-adin>/juice-shop`. Değiştirmezsen `Push Image` adımı hata verir |
+| `K3S_NODE_IP` | `Jenkinsfile.juice-shop`, `Jenkinsfile.clean-demo-app` | Kendi K3s node'unun private IP adresi |
 
-Before running, fill in `K3S_NODE_IP` (private IP of the k3s node) in
-**both** `Jenkinsfile.juice-shop` and `Jenkinsfile.clean-demo-app`.
-Everything else (`APP_GIT_URL`, `APP_BRANCH`, `DOCKERHUB_REPO`) is already
-hardcoded per file, since each file is dedicated to one app.
+`APP_GIT_URL` aynı kalabilir, uygulama repoları herkese açıktır.
 
-If your Docker Hub repo is **private**, k3s also needs pull credentials:
+Docker Hub repo'n **private** ise K3s'in imajı çekebilmesi için şunu da yap:
 
 ```bash
 kubectl -n stage create secret docker-registry regcred \
@@ -67,8 +64,9 @@ kubectl -n prod create secret docker-registry regcred \
   --docker-username=<user> --docker-password=<token> --docker-email=<email>
 ```
 
-Then add to all four `k8s/stage/deployment.yaml` and `k8s/prod/deployment.yaml`
-files — two live in the `juice-shop` fork, two in `clean-demo-app`:
+Ardından uygulama repolarındaki `k8s/stage/deployment.yaml` ve
+`k8s/prod/deployment.yaml` dosyalarına ekle. Bunun için uygulama reposunu
+fork'laman ve `APP_GIT_URL`'e kendi fork'unu yazman gerekir:
 
 ```yaml
 spec:
@@ -78,61 +76,36 @@ spec:
         - name: regcred
 ```
 
-## 8. Three Jenkins jobs, three Jenkinsfiles, two app repos
+## 7. Üç Jenkins job'ı
 
-Each app owns its own GitHub repo, including its own `k8s/stage/` and
-`k8s/prod/` manifests — nothing deploy-related lives in this
-(`devsecops-udemy`) repo anymore. This repo only keeps reference copies
-under `k8s/juice-shop/` and `k8s/clean-demo-app/` for teaching purposes;
-the pipelines never read those.
+Her job'ı "Pipeline" türünde oluştur. **Pipeline script** alanına ilgili
+Jenkinsfile'ın içeriğini yapıştır ("Pipeline script from SCM" değil).
 
-| Jenkins job name  | File                        | App repo                                   | Branch   | Expected result |
-|--------------------|------------------------------|-----------------------------------------------|----------|------------------|
-| `clean-demo-app`   | `Jenkinsfile.clean-demo-app` | `https://github.com/rbozburun/clean-demo-app`  | `main`   | Quality Gate passes, full run to prod |
-| `juice-shop`       | `Jenkinsfile.juice-shop`     | `https://github.com/rbozburun/juice-shop`      | `master` | Quality Gate fails at SAST, pipeline stops |
-| `clean-demo-app-vulnerable` | `Jenkinsfile.clean-demo-app-vulnerable` | `https://github.com/rbozburun/clean-demo-app` | `vulnerable` | SAST only reports, deploys to stage only (Falco demo) |
+| Job adı | Dosya | Uygulama reposu | Branch | Beklenen sonuç |
+|---|---|---|---|---|
+| `clean-demo-app` | `Jenkinsfile.clean-demo-app` | [clean-demo-app](https://github.com/rbozburun/clean-demo-app) | `main` | Quality Gate'ten geçer, `prod`'a kadar gider |
+| `juice-shop` | `Jenkinsfile.juice-shop` | [juice-shop](https://github.com/rbozburun/juice-shop) | `master` | SAST adımında Quality Gate'e takılır, durur |
+| `clean-demo-app-vulnerable` | `Jenkinsfile.clean-demo-app-vulnerable` | [clean-demo-app](https://github.com/rbozburun/clean-demo-app) | `vulnerable` | SAST yalnızca raporlar, `stage`'e deploy eder (Falco bölümü) |
 
-`juice-shop` points at **our fork**, not upstream `juice-shop/juice-shop` —
-upstream doesn't have (and shouldn't need) our `k8s/` manifests, and this is
-also where the deliberate SAST-breaking finding will live.
+Kubernetes manifest'leri uygulama repolarının kendi `k8s/` klasöründedir.
+Bu repodaki `k8s/` klasörünü pipeline'lar okumaz.
 
-They point at two different apps on purpose: Juice Shop has far too many
-real findings to isolate "just the one SAST issue" cleanly, so the no-break
-demo uses a tiny purpose-built static app instead. Its `main` branch has no
-findings — nothing to fix, nothing to toggle. Its `vulnerable` branch is only
-for the Falco demo and has its own job.
+### Portlar
 
-One name per app everywhere: GitHub repo, Docker Hub repo, Jenkins job name,
-SonarQube project key are all identical (`juice-shop` / `clean-demo-app`). The
-exception is the vulnerable build: its job and Sonar project are named
-`clean-demo-app-vulnerable`, and its images are tagged `vulnerable-<build number>`.
+| Uygulama | `stage` | `prod` |
+|---|---|---|
+| `juice-shop` | 30000 | 30001 |
+| `clean-demo-app` | 30002 | 30003 |
 
-Each job is set up as a "Pipeline" job with its **matching Jenkinsfile
-pasted directly into the job config** ("Pipeline script", not "Pipeline
-script from SCM"). Since each app repo now carries its own `k8s/`, the
-`Checkout` stage only needs to clone the app itself, into `./src` — no
-extra checkout step for this repo.
+İki uygulama birbirinin üzerine yazmaz. `clean-demo-app-vulnerable` ise
+`stage`'deki `clean-demo-app`'in yerine geçer. Temiz sürümü geri getirmek için
+`clean-demo-app` job'ını çalıştır.
 
-### Both apps live side by side
+## 8. Security group
 
-Each app gets its own Deployment/Service name (`juice-shop` or
-`clean-demo-app`) and its own NodePort in both namespaces, so running one
-job never overwrites the other's deployment:
+| Makine | Port | Kime açık olmalı? |
+|---|---|---|
+| K3s node | 6443 | Jenkins agent |
+| K3s node | 30000-30003 | Jenkins agent ve kendi IP adresin |
 
-| App              | stage NodePort | prod NodePort |
-|-------------------|-----------------|-----------------|
-| `juice-shop`       | `30000`           | `30001`           |
-| `clean-demo-app`   | `30002`           | `30003`           |
-
-These are fixed in each app repo's `k8s/stage/service.yaml` and
-`k8s/prod/service.yaml`. `clean-demo-app-vulnerable` deploys to the same
-`clean-demo-app` Deployment in `stage` and replaces the clean build; run the
-`clean-demo-app` job to put it back. The `DAST` stage reads the actual NodePort back
-from the cluster after deploy (doesn't hardcode it), so it always targets
-the right one.
-
-## 9. Security Groups
-
-- k3s node: allow inbound `6443` (kubeconfig access from Jenkins slave) and
-  `30000-30003` (NodePort access for DAST and browser access from Jenkins slave/your machine)
-- Jenkins master: allow inbound `8080` from the SonarQube host (same host here, so N/A) and from the k3s node if you use the SonarQube webhook from elsewhere
+Zafiyetli uygulamalar çalıştığı için bu portları herkese açma.
