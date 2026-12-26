@@ -1,206 +1,496 @@
 # Falco ile Runtime Security: uygulama rehberi
 
-Falco demosunun sıralı adımları. Hem SSH üzerinden demoyu yaparken izlediğim
-senaryo hem de uygulama slaytlarının kaynağı. Buradaki her şey uygulamaların
-gerçek davranışına göre tasarlandı (command injection ve alarmlar yerelde bir
-Linux container üzerinde doğrulandı).
+Slaytlardaki uygulama adımlarının sıralı hali. Her adımın başlığında, anlattığı
+slaytın adı yazar.
+
+**Aksi yazmıyorsa bütün komutlar K3s node'unda, `root` kullanıcısıyla
+çalıştırılır.**
 
 ## Demonun hikâyesi
 
-1. Shift-left taramalar (Terrascan, TruffleHog, Dependency-Check, SonarQube,
+1. Pipeline'daki taramalar (Terrascan, TruffleHog, Dependency-Check, SonarQube,
    Trivy, ZAP) **ne yayınladığımızı** kontrol eder. Hiçbiri container çalışmaya
    başladıktan sonra **ne yaptığını** görmez.
 2. Command injection açığı olan bir uygulama deploy ediyoruz. Saldırgan tek bir
-   `curl` ile uygulamaya ulaşıp container içinde komut çalıştırıyor.
-3. Falco bunu yakalıyor: bir kısmını hazır kurallarıyla, kalanını tek bir özel
-   kuralla.
-4. Özel kural fazla geniş, normal trafikte de alarm üretiyor. Kuralı
-   iyileştiriyoruz (tuning). Kurulumdan sonraki asıl iş bu döngüdür ve
-   pipeline'daki SAST ve DAST bulgularını değerlendirme şeklimizle aynıdır.
+   `curl` ile container içinde komut çalıştırıyor.
+3. Falco bunu yakalıyor, Falcosidekick e-posta gönderiyor, Falco Talon pod'u
+   siliyor.
+4. Prometheus, Loki ve Grafana ile ne zaman ve ne olduğunu inceliyoruz.
 
-## Topoloji (kursta kurduğumuz haliyle)
+## Ortam (Lab Setup: Falco on K3s)
 
-```
-your laptop ──SSH──> Jenkins Slave (Ubuntu, docker + kubectl + kubeconfig)
-                            │  kubectl -> 6443
-                            ▼
-                     k3s node (Ubuntu 24.04)
-                     ├─ ns stage : clean-demo-app (vulnerable)  NodePort 30002
-                     ├─ ns prod  : ...
-                     └─ ns falco : falco + falcosidekick (DaemonSet)
-```
+| Nerede? | Ne var? | Port |
+|---|---|---|
+| `stage` | juice-shop, clean-demo-app | 30000, 30002 |
+| `prod` | juice-shop, clean-demo-app | 30001, 30003 |
+| `falco` | Falco (DaemonSet), Falcosidekick ve arayüzü, Talon | 30282 |
+| `monitoring` | Prometheus, Grafana, Loki, Alloy | 30300 |
 
-Slave üzerinden çalışıyorum. Slave'deki kubeconfig zaten k3s node'unu
-gösteriyor, bu yüzden aşağıdaki her `kubectl` komutu slave'de çalışır ve k3s
-cluster'ını etkiler.
+Security group'ta 30282 ve 30300 portlarını yalnızca kendi IP adresine aç.
 
 ---
 
-## Adım 0: k3s node'unda ön kontrol (driver hazır mı?)
+## Bölüm 1: Falco
 
-k3s node'una SSH ile bağlan (veya slave üzerinden çalıştır) ve eBPF driver'ının
-hiçbir şey derlemeden çalışacağını doğrula:
+### Adım 1: Helm'i kur (Install Helm on K3s Node)
 
 ```bash
-uname -r                     # expect 6.x on Ubuntu 24.04 (>= 5.8 is enough)
-ls /sys/kernel/btf/vmlinux   # must exist -> modern_ebpf is good to go
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+
+sudo snap install helm --classic
+helm version
+kubectl get nodes
 ```
 
-**Ekran görüntüsü:** kernel sürümü ve BTF dosyasının var olduğu.
+`export` yalnızca o terminalde geçerlidir. Yeni bir terminalde Helm
+`localhost:8080: connection refused` hatası verirse bu satırı tekrar çalıştır.
 
-## Adım 1: Falco'yu kur (Helm)
-
-Helm, kubeconfig'in olduğu yerde çalışır (slave uygundur):
+### Adım 2: Falco chart'ını indir (Get Falco Helm Charts)
 
 ```bash
 helm repo add falcosecurity https://falcosecurity.github.io/charts
 helm repo update
-helm install falco falcosecurity/falco \
-  --namespace falco --create-namespace \
-  -f falco-values.yaml
+
+helm pull falcosecurity/falco --version 9.2.2 --untar
+ls falco/
+ls falco/charts/
 ```
 
-`falco-values.yaml` (bu klasörde) k3s'te önemli olan üç şeyi ayarlar:
-`driver.kind=modern_ebpf`, **k3s'in containerd socket'i**
-(`/run/k3s/containerd/containerd.sock`, k3s'te en sık takılınan nokta) ve özel
-kuralımız.
+Sonraki `helm upgrade` komutları bu `falco/` klasörünü kullanır, hepsini aynı
+dizinde çalıştır.
 
-Çalıştığını ve driver'ın yüklendiğini doğrula:
+### Adım 3: Falco'yu kur (Install Falco with Helm)
+
+`<ui-password>` yerine kendi parolanı yaz:
 
 ```bash
-kubectl -n falco get pods
-kubectl -n falco logs -l app.kubernetes.io/name=falco | grep -i "driver\|falco initialized\|rules"
+helm install falco ./falco \
+  --namespace falco --create-namespace \
+  --set driver.kind=modern_ebpf \
+  --set tty=true \
+  --set falcosidekick.enabled=true \
+  --set falcosidekick.webui.enabled=true \
+  --set falcosidekick.webui.service.type=NodePort \
+  --set falcosidekick.webui.service.nodePort=30282 \
+  --set falcosidekick.webui.user="admin:<ui-password>"
 ```
 
-**Ekran görüntüsü:** Falco pod'u `Running`, logda modern_ebpf probe'unu ve
-"rules loaded" ifadesini gösteren satır.
+### Adım 4: Kurulumu doğrula (Verify the Installation)
 
-## Adım 2: Zafiyetli uygulamayı deploy et
+```bash
+kubectl get pods -n falco
+kubectl logs -n falco -l app.kubernetes.io/name=falco -c falco
+kubectl get svc -n falco
+```
 
-`clean-demo-app-vulnerable` Jenkins job'ını çalıştır
+Bütün pod'lar `Running` olmalı. Arayüz: `http://<node-ip>:30282`
+
+`CrashLoopBackOff` görürsen önce `kubectl describe pod` ve loglara bak. Sebep
+genellikle kernel veya driver'dır: `uname -r` 5.8 veya üstü olmalı.
+
+### Adım 5: Hazır kuralları tetikle (Trigger a Detection)
+
+Terminal 1, alarmları izle:
+
+```bash
+kubectl logs -n falco -l app.kubernetes.io/name=falco -c falco -f
+```
+
+Terminal 2, `stage` içinde bir pod aç:
+
+```bash
+kubectl -n stage run attacker --image=alpine:3.20 -it --rm --restart=Never -- sh
+```
+
+Pod'un içinde:
+
+```bash
+cat /etc/shadow
+cp /bin/busybox /tmp/bb && /tmp/bb id
+wget -qO- --no-check-certificate https://kubernetes.default.svc.cluster.local
+exit
+```
+
+Beklenen alarmlar (Default Rules We Triggered):
+
+| Komut | Kural | Öncelik |
+|---|---|---|
+| terminal ile `sh` | Terminal shell in container | Notice |
+| `cat /etc/shadow` | Read sensitive file untrusted | Warning |
+| `/tmp/bb id` | Drop and execute new binary in container | Critical |
+| `wget kubernetes.default...` | Contact K8S API Server From Container | Notice |
+
+### Adım 6: Özel kural yaz (Write a Custom Rule, Load the Rule and Test)
+
+`custom-rules.yaml` dosyasını oluştur:
+
+```bash
+cat > custom-rules.yaml <<'EOF'
+customRules:
+  devsecops-rules.yaml: |-
+    - list: app_namespaces
+      items: [stage, prod]
+    - rule: Network tool in app namespace
+      desc: curl, wget or nc started in stage or prod
+      condition: >
+        spawned_process
+        and container
+        and proc.name in (curl, wget, nc, ncat)
+        and k8s.ns.name in (app_namespaces)
+      output: >
+        Network tool in %k8s.ns.name (pod=%k8s.pod.name
+        command=%proc.cmdline)
+      priority: CRITICAL
+      tags: [devsecops, network, mitre_cmd_control]
+EOF
+```
+
+Yükle:
+
+```bash
+helm upgrade falco ./falco -n falco --reuse-values -f custom-rules.yaml
+
+kubectl rollout restart daemonset/falco -n falco
+kubectl rollout status daemonset/falco -n falco
+```
+
+`--reuse-values` önceki ayarları korur. Unutursan Falcosidekick ve arayüzü
+kapanır.
+
+Test et:
+
+```bash
+kubectl -n stage run attacker --image=alpine:3.20 -it --rm --restart=Never -- sh
+```
+
+Pod'un içinde `wget -qO- http://example.com` çalıştırıp `exit` ile çık, sonra
+alarmı ara:
+
+```bash
+kubectl logs -n falco -l app.kubernetes.io/name=falco -c falco --tail=-1 | grep "Network tool"
+```
+
+### Adım 7: Kritik alarmları e-posta ile al (Send Critical Alerts by Email)
+
+`<you>` yerine kendi Gmail adresini yaz. Parola olarak Gmail uygulama şifresi
+gerekir, normal hesap parolası çalışmaz.
+
+```bash
+read -rsp "Gmail app password: " SMTP_PASS; echo
+kubectl -n falco create secret generic falco-smtp \
+  --from-literal=SMTP_USER=<you>@gmail.com \
+  --from-literal=SMTP_PASSWORD="$SMTP_PASS"
+unset SMTP_PASS
+
+helm upgrade falco ./falco -n falco --reuse-values \
+  --set falcosidekick.config.existingSecret=falco-smtp \
+  --set falcosidekick.config.smtp.hostport=smtp.gmail.com:587 \
+  --set falcosidekick.config.smtp.from=<you>@gmail.com \
+  --set falcosidekick.config.smtp.to=<you>@gmail.com \
+  --set falcosidekick.config.smtp.minimumpriority=critical
+```
+
+## Bölüm 2: Zafiyetli uygulama ve saldırı
+
+### Adım 8: Zafiyetli sürümü deploy et (Deploy the Vulnerable Build)
+
+Jenkins'te `clean-demo-app-vulnerable` job'ını çalıştır
 (`Jenkinsfile.clean-demo-app-vulnerable`, kurulumu `docs/jenkins-setup.md`
-içinde). Job, `vulnerable` branch'ini çeker, SAST'ı yalnızca rapor modunda
-çalıştırır, imajı build edip push'lar ve `stage`'e deploy eder.
-
-Sonra sonucu kontrol et:
+içinde). Job, `vulnerable` branch'ini SAST'tan yalnızca rapor modunda geçirir,
+imajı push'lar ve `stage`'e deploy eder. Sonra kontrol et:
 
 ```bash
 kubectl -n stage rollout status deployment/clean-demo-app
-kubectl -n stage get svc clean-demo-app    # note the NodePort (30002)
+kubectl -n stage get svc clean-demo-app
 ```
 
-Bu sürüm, `stage`'deki temiz sürümün yerine geçer. Demo sırasında
-`clean-demo-app` job'ını çalıştırma: temiz imajı geri getirir.
+- Bu imaj bilerek saldırıya açıktır. Yalnızca `stage`, asla `prod`.
+- Demo sırasında `clean-demo-app` job'ını çalıştırma, temiz imajı geri getirir.
+- Jenkins yoksa Jenkins slave üzerinde `deploy-vulnerable.sh` aynı işi yapar
+  (SAST olmadan).
 
-Jenkins yoksa `deploy-vulnerable.sh` aynı build ve deploy işlemini elle yapar
-(SAST olmadan).
+### Adım 9: Enjekte edilen shell'i yakala (Catch the Injected Shell)
 
-**Ekran görüntüsü:** deployment tamamlanmış, servis NodePort 30002'de.
+Bu kuralı Adım 6'daki `custom-rules.yaml` dosyasında ilk kuralın altına, aynı
+girintiyle ekle:
 
-## Adım 3: Falco'yu izle
+```yaml
+    - rule: Shell spawned by web app
+      desc: A shell with node as its parent in stage or prod
+      condition: >
+        spawned_process
+        and container
+        and k8s.ns.name in (app_namespaces)
+        and proc.pname = node
+        and proc.name in (shell_binaries)
+      output: >
+        Shell spawned by web app (possible command injection)
+        pod=%k8s.pod.name ns=%k8s.ns.name parent=%proc.pname
+        cmd=%proc.cmdline image=%container.image.repository
+      priority: CRITICAL
+      tags: [container, process, mitre_execution, T1059]
+```
 
-Bunu demo boyunca ayrı bir terminalde açık bırak:
+Adım 6'daki "Yükle" komutlarını tekrar çalıştır.
+
+### Adım 10: curl ile saldır (Attack with curl)
+
+Terminal 1:
 
 ```bash
-kubectl -n falco logs -l app.kubernetes.io/name=falco -f
+kubectl logs -n falco -l app.kubernetes.io/name=falco -c falco -f
 ```
 
-## Adım 4: curl ile saldır
-
-Slave'den çalıştır (security group NodePort'a izin veriyorsa kendi
-bilgisayarından da olur). `attack.sh` bunları tek tek çalıştırır:
+Terminal 2 (`attack.sh` aynı istekleri tek tek gönderir):
 
 ```bash
-NODE=<k3s-node-ip>
-curl "http://$NODE:30002/api/ping?host=8.8.8.8"          # benign
-curl "http://$NODE:30002/api/ping?host=8.8.8.8;id"       # injection -> runs id
-curl "http://$NODE:30002/api/ping?host=;cat%20/etc/shadow"
-curl "http://$NODE:30002/api/ping?host=;sh%20-c%20id"
+NODE=$(hostname -I | awk '{print $1}')
+curl "http://$NODE:30002/api/ping?host=8.8.8.8"              # benign
+curl "http://$NODE:30002/api/ping?host=8.8.8.8;id"           # injection
+curl "http://$NODE:30002/api/ping?host=;cat%20/etc/shadow"   # sensitive file
+curl "http://$NODE:30002/api/ping?host=;sh%20-c%20id"        # shell
 ```
 
-Beklenen alarmlar:
-
-| curl | Tetiklenen kural | Kaynak |
+| İstek | Falco alarmı | E-posta |
 |---|---|---|
-| `;cat /etc/shadow` | **Read sensitive file untrusted** | Falco'nun hazır kuralı |
-| `;id` / `;sh -c id` | **Shell spawned by web app** | özel kuralımız |
-| zararsız `host=8.8.8.8` | **Shell spawned by web app** (false positive!) | özel kuralımız |
+| `host=8.8.8.8` | Shell spawned by web app | Evet (false positive) |
+| `;id` | Shell spawned by web app | Evet |
+| `;cat /etc/shadow` | Shell spawned by web app + Read sensitive file untrusted | Evet (shell kuralı) |
+| `;sh -c id` | Shell spawned by web app | Evet |
 
-Zararsız istek de özel kuralı tetikler, çünkü uygulama `ping` komutunu zaten bir
-shell üzerinden çalıştırıyor. Bu bilinçli bir seçim, Adım 6'ya zemin hazırlıyor.
+Normal ping de alarm üretir, çünkü uygulama `ping` komutunu bir shell üzerinden
+çalıştırır.
 
-**Ekran görüntüsü:** Falco logunda bir `Read sensitive file untrusted` ve bir
-`Shell spawned by web app` alarmı; pod, namespace ve image alanları dolu.
-
-## Adım 5: Bir alarmı alan alan oku
-
-Bir alarm satırı seç ve kuralla eşleştir ("Falco Rule Anatomy" ve "Conditions &
-Fields" slaytlarına bağlanır). Şu alanları göster: `k8s.ns.name=stage`,
-`k8s.pod.name=...`, `proc.cmdline`, `container.image.repository`.
-
-## Adım 6: False positive'i düzelt
-
-Zararsız ping kuralımızı tetikliyor. Çözüm kuralı silmek DEĞİL, tek meşru durum
-için dar bir istisna eklemek. `custom-rules.yaml` içinde kuralı, yalnızca `ping`
-çalıştıran shell'e izin verecek şekilde genişlet ve yeniden uygula:
+### Adım 11: E-postayı kontrol et (From Alert to Inbox)
 
 ```bash
-helm upgrade falco falcosecurity/falco -n falco -f falco-values.yaml
+kubectl -n falco logs deploy/falco-falcosidekick | grep SMTP
 ```
 
-Sonra Adım 4'ü tekrarla: zararsız ping artık sessiz, injection hâlâ alarm
-üretiyor. SAST/DAST bulgularında yaptığımız değerlendirmenin aynısı: gerçek
-sinyali tut, gürültüyü at.
+`SMTP - Sent OK` satırını görmelisin.
 
-**Ekran görüntüsü:** zararsız istek alarm üretmiyor, injection hâlâ üretiyor.
+### Ek adım: False positive'i düzelt (slaytlarda yok)
 
-## Adım 7: Alarmı bir yere yönlendir (Falcosidekick)
+Kuralı silmek yerine tek bir normal durum için dar bir istisna ekliyoruz.
+`custom-rules.yaml` içinde `Shell spawned by web app` kuralının `condition`
+kısmına son satır olarak ekle:
 
-`falco-values.yaml`, Falcosidekick'i ve web arayüzünü açar. Arayüzdeki alarm
-akışını göster; istersen bir Slack webhook'u ekle, alarm bir kanala anında
-düşsün. Bu adım Monitoring/Grafana bölümüne geçiş köprüsüdür.
+```yaml
+        and not proc.cmdline regex 'sh -c ping -c 1 [0-9A-Za-z.:-]+'
+```
 
-**Ekran görüntüsü:** Falcosidekick web arayüzünde alarmlar; (isteğe bağlı) Slack
-mesajı.
-
-## Sonraki bölümlerin dosyaları
-
-Bu demodan sonraki slaytlar aşağıdaki dosyaları kullanır. Kurulum komutu her
-dosyanın başında yazılıdır.
-
-| Dosya | Ne için? |
-|---|---|
-| `runtime-security-falco/talon-values.yaml` | Falco Talon: saldırıya uğrayan pod'u siler, yalnızca `stage` |
-| `monitoring/loki-values.yaml` | Loki: tek pod, loglar kalıcı değil |
-| `monitoring/config.alloy` | Grafana Alloy: `stage`, `prod` ve `falco` loglarını toplar |
-
-## Temizlik
+Yeniden yükle:
 
 ```bash
-helm uninstall falco -n falco
-kubectl delete ns falco
-kubectl -n stage delete deployment,service clean-demo-app
+helm upgrade falco ./falco -n falco --reuse-values -f custom-rules.yaml
+
+kubectl rollout restart daemonset/falco -n falco
+kubectl rollout status daemonset/falco -n falco
+```
+
+Adım 10'u tekrarla: normal ping artık sessiz, diğer üç istek hâlâ alarm üretir.
+
+`startswith "sh -c ping"` kullanma. Saldırı da aynı şekilde başladığı için
+(`sh -c ping -c 1 8.8.8.8;id`) onu da gizler. `regex` komutun tamamına bakar,
+`;` gibi bir karakter görünce istisna geçersiz olur.
+
+## Bölüm 3: Otomatik müdahale (Falco Talon)
+
+### Adım 12: Talon'u aç (Write a Response Rule, Turn On Falco Talon)
+
+```bash
+REPO=https://raw.githubusercontent.com/rbozburun/devsecops-udemy/main
+curl -fsSLO $REPO/runtime-security-falco/talon-values.yaml
+
+helm upgrade falco ./falco -n falco --reuse-values -f talon-values.yaml
+
+kubectl -n falco rollout status deploy/falco-talon
+kubectl -n falco rollout status deploy/falco-falcosidekick
+```
+
+Eski pod'un kapanması için birkaç saniye bekle. Listede Talon olmalı:
+
+```bash
+kubectl -n falco logs deploy/falco-falcosidekick | grep "Enabled Outputs"
+```
+
+Talon varsayılan olarak bütün cluster'da pod silebilir ve Secret okuyabilir. Lab
+için uygundur, gerçek ortamda yetkisini daralt.
+
+### Adım 13: Müdahaleyi izle (Watch It Respond)
+
+Terminal 1:
+
+```bash
+kubectl -n stage get pods -w
+```
+
+Terminal 2:
+
+```bash
+NODE=$(hostname -I | awk '{print $1}')
+curl "http://$NODE:30002/api/ping?host=8.8.8.8"
+curl "http://$NODE:30002/api/ping?host=;cat%20/etc/shadow"
+kubectl -n stage exec -it deploy/clean-demo-app -- sh
+
+kubectl get events -A | grep falco-talon:action
+```
+
+| İşlem | Sonuç |
+|---|---|
+| `host=8.8.8.8` | Pod çalışmaya devam eder |
+| `;cat /etc/shadow` | Pod silinir, yenisi açılır. Dosya yine de okunmuş olabilir |
+| `exec -it ... sh` | Pod silinir, shell bağlantın kopar |
+
+### Kapanış: Detection Is Not Prevention
+
+Falco saldırıyı gördü, Talon pod'u sildi, ama dosya çoktan okunmuştu. Asıl
+çözümler:
+
+| Saldırı | Önlem |
+|---|---|
+| `;id` | Kodda `exec` yerine `execFile` kullan |
+| `cat /etc/shadow` | Container'ı root olmayan kullanıcıyla çalıştır |
+| `sh -c id` | İçinde shell olmayan distroless imaj kullan |
+| `wget http://example.com` | NetworkPolicy ile dışarı çıkışı kapat |
+
+## Bölüm 4: Prometheus ve Grafana
+
+### Adım 14: Kur (Install Prometheus & Grafana)
+
+```bash
+free -h
+
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+
+helm install monitoring prometheus-community/kube-prometheus-stack \
+  --version 96.10.0 -n monitoring --create-namespace \
+  --set alertmanager.enabled=false \
+  --set grafana.service.type=NodePort --set grafana.service.nodePort=30300
+
+kubectl -n monitoring rollout status deploy/monitoring-grafana
+kubectl -n monitoring get pods
+```
+
+### Adım 15: Falco'yu bağla (Connect Falco to Prometheus)
+
+```bash
+helm upgrade falco ./falco -n falco --reuse-values \
+  --set falcosidekick.serviceMonitor.enabled=true \
+  --set falcosidekick.serviceMonitor.additionalLabels.release=monitoring
+
+kubectl -n falco get servicemonitor
+
+# Grafana password (user: admin)
+kubectl -n monitoring get secret monitoring-grafana \
+  -o jsonpath='{.data.admin-password}' | base64 -d; echo
+```
+
+`http://<node-ip>:30300` adresini aç, Explore ekranında çalıştır. Her satır `1`
+olmalı:
+
+```promql
+up{job="falco-falcosidekick"}
+```
+
+ServiceMonitor görünmüyorsa önce Prometheus'u kur. Helm onu hata vermeden atlar.
+
+### Adım 16: Saldırıyı grafikte gör (Chart the Attack)
+
+```bash
+NODE=$(hostname -I | awk '{print $1}')
+for i in 1 2 3; do curl "http://$NODE:30002/api/ping?host=;cat%20/etc/shadow"; sleep 30; done
+```
+
+Grafana Explore'da:
+
+```promql
+sum by (rule) (falcosecurity_falcosidekick_falco_events_total{k8s_ns_name="stage"})
+```
+
+Pod'ların CPU ve belleği için Dashboards altında `Namespace (Pods)` ara ve
+`stage`'i seç (Watch the Cluster Too).
+
+## Bölüm 5: Loki ve Alloy
+
+### Adım 17: Loki'yi kur (Install Loki)
+
+```bash
+REPO=https://raw.githubusercontent.com/rbozburun/devsecops-udemy/main
+curl -fsSLO $REPO/monitoring/loki-values.yaml
+
+helm repo add grafana-community https://grafana-community.github.io/helm-charts
+helm repo update
+helm install loki grafana-community/loki \
+  --version 22.8.0 -n monitoring -f loki-values.yaml
+
+kubectl -n monitoring rollout status sts/loki
+```
+
+Loglar pod'un içinde tutulur, Loki pod'u silinirse kaybolur.
+
+### Adım 18: Alloy'u kur (Alloy Configuration, Install Alloy)
+
+```bash
+REPO=https://raw.githubusercontent.com/rbozburun/devsecops-udemy/main
+curl -fsSLO $REPO/monitoring/config.alloy
+
+helm repo add grafana https://grafana.github.io/helm-charts
+helm install alloy grafana/alloy --version 1.17.0 -n monitoring \
+  --set controller.type=deployment --set-file alloy.configMap.content=config.alloy
+
+kubectl -n monitoring rollout status deploy/alloy
+```
+
+Alloy `stage`, `prod` ve `falco` pod'larının loglarını toplar.
+
+### Adım 19: Falco ve Grafana'yı bağla (Connect Falco and Grafana)
+
+```bash
+helm upgrade falco ./falco -n falco --reuse-values \
+  --set falcosidekick.config.loki.hostport=http://loki.monitoring:3100
+
+kubectl -n falco rollout status deploy/falco-falcosidekick
+kubectl -n falco logs deploy/falco-falcosidekick | grep "Enabled Outputs"
+```
+
+Listede Loki olmalı. Grafana'da: Connections > Data sources > Add new data
+source > Loki. URL alanına `http://loki:3100` yaz, `Save & test`'e bas.
+
+### Adım 20: Saldırıyı loglarda bul (Find the Attack)
+
+```bash
+NODE=$(hostname -I | awk '{print $1}')
+curl "http://$NODE:30002/api/ping?host=;cat%20/etc/shadow"
+```
+
+Grafana Explore'da veri kaynağını Loki yap. Saldırgan ne çalıştırdı?
+
+```logql
+{rule="Read sensitive file untrusted", k8s_ns_name=~"stage|prod"}
+```
+
+Biz nasıl müdahale ettik?
+
+```logql
+{namespace="falco", pod_name=~"falco-talon.*"} |= "has been terminated"
+```
+
+Uygulamanın kendi logları (The App Said Nothing). Saldırıdan hiç iz yok, çünkü
+uygulama istekleri loglamıyor:
+
+```logql
+{namespace=~"stage|prod"}
 ```
 
 ---
 
-## Eklenecek yeni slaytlar (Falco bölümü, mevcut 153. slayttan sonra)
+## Temizlik
 
-Mevcut 139-153 arası slaytlar teoriyi iyi anlatıyor. Bunlar uygulama kısmını
-ekler:
-
-| # | Slayt | Kaynağı |
-|---|---|---|
-| A | Falco Demo: plan (yukarıdaki topoloji şeması) | bu rehber |
-| B | Falco'yu k3s'e kur (Helm + containerd socket sorunu) | Adım 0-1 |
-| C | Zafiyetli uygulamayı deploy et (command injection hatırlatması) | Adım 2 |
-| D | curl ile saldır: hazır kurallar /etc/shadow okumasını yakalar | Adım 3-4 |
-| E | Özel kural yaz: enjekte edilen shell'i yakala | Adım 4-5 + custom-rules.yaml |
-| F | False positive'i düzelt (zararsız ping) | Adım 6 |
-| G | Alarmları Falcosidekick ile yönlendir | Adım 7 |
-| H | Detection ≠ Prevention / kapanış | - |
-
-E slaytı mevcut sunumun açık bıraktığı döngüyü kapatır: 150. slaytın notu henüz
-var olmayan bir "Write a Custom Rule" slaytına işaret ediyor, 151. slaytın
-başlığı ise arkasında bir demo olmadan "Fields we used today". O demo bu
-slaytlardır.
+```bash
+helm uninstall alloy loki monitoring -n monitoring
+helm uninstall falco -n falco
+kubectl delete ns monitoring falco
+kubectl -n stage delete deployment,service clean-demo-app
+```
