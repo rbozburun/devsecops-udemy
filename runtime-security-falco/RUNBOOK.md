@@ -579,26 +579,38 @@ denemelerini 404 olarak göstermeli:
 
 ## Bölüm 7: Senaryo 2, mağazanın en yoğun saatleri
 
-### Adım 25: Mağazayı bağla (Connect the Shop)
+Mağazamız `prod`'da canlı, müşteriler alışveriş yapıyor. En yoğun saati arıyoruz.
+Mağaza olarak Juice Shop'u, müşteri olarak bir script'i kullanıyoruz.
+
+### Adım 25: Mağazayı aç (Open the Shop)
+
+Pipeline'ı beklemeden hazır imajı elle deploy et. Manifest'teki imaj yer
+tutucudur, gerçek imajı `set image` verir, o satırı atlama.
 
 ```bash
-kubectl -n prod get pods -l app=juice-shop
-
 REPO=https://raw.githubusercontent.com/rbozburun/devsecops-udemy/main
-curl -fsSLO $REPO/monitoring/juice-shop-servicemonitor.yaml
-kubectl apply -f juice-shop-servicemonitor.yaml
+kubectl apply -n prod -f $REPO/k8s/juice-shop/prod/deployment.yaml
+kubectl apply -n prod -f $REPO/k8s/juice-shop/prod/service.yaml
+kubectl -n prod set image deployment/juice-shop juice-shop=rbozburun/juice-shop:3
+kubectl -n prod rollout status deployment/juice-shop
 ```
 
-Bir dakika sonra Prometheus'ta `1` görmelisin:
+Tarayıcıda `http://<node-ip>:30001` adresini aç.
+
+### Adım 26: Mağazayı bağla (Connect the Shop)
+
+```bash
+REPO=https://raw.githubusercontent.com/rbozburun/devsecops-udemy/main
+kubectl apply -f $REPO/monitoring/juice-shop-servicemonitor.yaml
+```
+
+Bir dakika sonra Grafana Explore'da, veri kaynağı Prometheus iken `1` görmelisin:
 
 ```promql
-up{job="juice-shop"}
+up{job="juice-shop", namespace="prod"}
 ```
 
-Juice Shop `prod`'da çalışmıyorsa `stage`'dekini kullan: script'e port olarak
-`30000` ver, sorgularda `namespace="stage"` yaz.
-
-### Adım 26: 24 dakikada bir gün (One Day in 24 Minutes)
+### Adım 27: Müşteriler geliyor (Customers Arrive)
 
 ```bash
 REPO=https://raw.githubusercontent.com/rbozburun/devsecops-udemy/main
@@ -606,33 +618,50 @@ curl -fsSLO $REPO/monitoring/traffic.sh
 bash traffic.sh $(hostname -I | awk '{print $1}')
 ```
 
-1 dakika, mağazada 1 saattir. Script her satırda gerçek saati ve mağaza saatini
-yazar. Sayılar uydurmadır, amaç yöntemi göstermektir.
+Müşteriler rastgele anlarda girer, arama yapar, 1-3 ürüne bakar, bir kısmı satın
+alır. 1 dakika, mağazada 1 saattir; bir gün 24 dakika sürer. Script her satırda
+gerçek saati ve mağaza saatini yazar. Sayılar simülasyondur.
 
-### Adım 27: Günü oku (Read the Day)
+### Adım 28: En yoğun saati bul (Find the Busiest Hour)
 
-Son mağaza saatindeki istek sayısı:
+Son mağaza saatindeki istek sayısı. Zirve 20:00, ikinci tepe 12:00:
 
 ```promql
 sum(increase(http_requests_count{job="juice-shop", namespace="prod"}[1m]))
 ```
 
-Son mağaza saatindeki sipariş sayısı:
+Gerçek bir mağazada `1m` yerine `1h` yazıp son 7 güne bakarsın.
+
+### Adım 29: Ne zaman satın alıyorlar? (When Do They Buy?)
+
+Öğlen kalabalık, ama satış akşam. İlk siparişe kadar sonuç boş gelir:
 
 ```promql
 juiceshop_orders_placed_total{namespace="prod"}
 - juiceshop_orders_placed_total{namespace="prod"} offset 1m
 ```
 
-İki ziyaret zirvesi var (12:00 ve 20:00), ama satış zirvesi yalnızca akşam.
-Gerçek bir mağazada `1m` yerine `1h` yazıp son 7 güne bakarsın.
+### Adım 30: Mağaza zirveyi kaldırıyor mu? (Can the Shop Carry the Peak?)
+
+İşlemci kullanımı (sınır 0.5 çekirdek):
+
+```promql
+sum(rate(container_cpu_usage_seconds_total{namespace="prod", container="juice-shop"}[2m]))
+```
+
+Sunucu hataları, `0` olmalı:
+
+```promql
+sum(increase(http_requests_count{namespace="prod", status_code="5XX"}[1m])) or vector(0)
+```
 
 ---
 
 ## Temizlik
 
 ```bash
-kubectl delete -f juice-shop-servicemonitor.yaml
+kubectl -n monitoring delete servicemonitor juice-shop
+kubectl -n prod delete deployment,service juice-shop
 helm uninstall alloy loki monitoring -n monitoring
 helm uninstall falco -n falco
 kubectl delete ns monitoring falco
