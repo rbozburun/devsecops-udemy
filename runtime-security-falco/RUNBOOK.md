@@ -501,12 +501,14 @@ bash incident.sh $(hostname -I | awk '{print $1}')
 
 ### Adım 22: Beş soruyla incele (Case File)
 
-Bütün sorgular Grafana Explore'da çalışır.
+Bütün sorgular Grafana Explore'da çalışır. **Options** altındaki **Type** ayarı
+`Range` olmalı, yalnızca 3. sorunun ilk sorgusunda `Instant` seçilir.
 
 **1. Ne zaman başladı?** (veri kaynağı: Prometheus) İlk basamak başlangıç, son
 basamak bitiştir:
 
 ```promql
+# Type: Range
 sum by (rule) (falcosecurity_falcosidekick_falco_events_total{k8s_ns_name="stage"})
 ```
 
@@ -523,13 +525,13 @@ sum by (rule) (falcosecurity_falcosidekick_falco_events_total{k8s_ns_name="stage
 sum by (k8s_ns_name, k8s_pod_name, rule) (count_over_time({rule=~".+"}[1h]))
 ```
 
-Dışarı bağlantı oldu mu? (Adım 6'daki kural gerekir)
+Dışarı bağlantı oldu mu? (tür: Range, Adım 6'daki kural gerekir)
 
 ```logql
 {rule="Network tool in app namespace"}
 ```
 
-**4. Nasıl müdahale ettik?** (Loki)
+**4. Nasıl müdahale ettik?** (Loki, tür: Range)
 
 ```logql
 {namespace="falco", pod_name=~"falco-talon.*"} |= "has been terminated"
@@ -627,6 +629,7 @@ gerçek saati ve mağaza saatini yazar. Sayılar simülasyondur.
 Son mağaza saatindeki istek sayısı. Zirve 20:00, ikinci tepe 12:00:
 
 ```promql
+# Type: Range
 sum(increase(http_requests_count{job="juice-shop", namespace="prod"}[1m]))
 ```
 
@@ -637,6 +640,7 @@ Gerçek bir mağazada `1m` yerine `1h` yazıp son 7 güne bakarsın.
 Öğlen kalabalık, ama satış akşam. İlk siparişe kadar sonuç boş gelir:
 
 ```promql
+# Type: Range
 juiceshop_orders_placed_total{namespace="prod"}
 - juiceshop_orders_placed_total{namespace="prod"} offset 1m
 ```
@@ -646,12 +650,14 @@ juiceshop_orders_placed_total{namespace="prod"}
 İşlemci kullanımı (sınır 0.5 çekirdek):
 
 ```promql
+# Type: Range
 sum(rate(container_cpu_usage_seconds_total{namespace="prod", container="juice-shop"}[2m]))
 ```
 
 Sunucu hataları, `0` olmalı:
 
 ```promql
+# Type: Range
 sum(increase(http_requests_count{namespace="prod", status_code="5XX"}[1m])) or vector(0)
 ```
 
